@@ -26,6 +26,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
@@ -47,6 +48,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import java.io.ByteArrayOutputStream
@@ -89,6 +91,7 @@ fun PaintScreen(
     var redoActions by remember(file?.id) { mutableStateOf(emptyList<PaintAction>()) }
     var tool by remember { mutableStateOf(PaintTool.PENCIL) }
     var selectedColor by remember { mutableIntStateOf(AndroidColor.BLACK) }
+    var colorPickerOpen by remember { mutableStateOf(false) }
     var selectedWidth by remember { mutableFloatStateOf(5f) }
     var selectedActionIndex by remember { mutableStateOf<Int?>(null) }
     val localView = LocalView.current
@@ -118,6 +121,7 @@ fun PaintScreen(
         if (file != null) try {
             val bytes = repository.readPaint(file.id)
             val decoded = withContext(Dispatchers.Default) { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }
+                ?: error("Не вдалося декодувати малюнок ${file.name}")
             baseBitmap = decoded
             loaded = true
         } catch (failure: Exception) {
@@ -134,7 +138,7 @@ fun PaintScreen(
             val size = canvasSize
             val savedBase = baseBitmap
             val savedActions = actions
-            val bytes = withContext(Dispatchers.Default) { renderPng(size, savedBase, savedActions) }
+            val bytes = withContext(Dispatchers.Default) { renderPaintBytes(size, savedBase, savedActions, currentName) }
             val saved = currentId?.let { repository.writePaint(it, bytes) }
                 ?: repository.createPaint(currentName, file?.parentId ?: FileOperations.ROOT_ID, bytes)
             currentId = saved.id; currentName = saved.name
@@ -149,7 +153,7 @@ fun PaintScreen(
             val size = canvasSize
             val savedBase = baseBitmap
             val savedActions = actions
-            val bytes = withContext(Dispatchers.Default) { renderPng(size, savedBase, savedActions) }
+            val bytes = withContext(Dispatchers.Default) { renderPaintBytes(size, savedBase, savedActions, saveAsName) }
             val saved = repository.createPaint(saveAsName, file?.parentId ?: FileOperations.ROOT_ID, bytes)
             currentId = saved.id; currentName = saved.name
             val decoded = withContext(Dispatchers.Default) { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }
@@ -199,6 +203,19 @@ fun PaintScreen(
                     Box(Modifier.padding(3.dp).size(32.dp).background(color).border(if (selectedColor == color.toArgb()) 3.dp else 1.dp, Color.DarkGray).clickable { selectedColor = color.toArgb() })
                 }
                 Box(Modifier.padding(3.dp).size(32.dp).background(Color.Gray).border(if (selectedColor == Color.Gray.toArgb()) 3.dp else 1.dp, Color.DarkGray).clickable { selectedColor = Color.Gray.toArgb() })
+                Box(
+                    Modifier.padding(3.dp).size(32.dp)
+                        .background(Color(selectedColor))
+                        .border(1.dp, Color.DarkGray)
+                        .clickable { colorPickerOpen = true }
+                        .semantics { contentDescription = "Вибрати інший колір" },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("+", Modifier.background(Color.White).padding(horizontal = 3.dp), color = Color.Black)
+                    Box(Modifier.fillMaxWidth().height(5.dp).align(Alignment.BottomCenter).background(
+                        Brush.horizontalGradient(listOf(Color.Red, Color.Yellow, Color.Green, Color.Cyan, Color.Blue, Color.Magenta)),
+                    ))
+                }
             }
             Column(Modifier.fillMaxSize()) {
                 Row(Modifier.fillMaxWidth().background(Color.White).horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -370,6 +387,11 @@ fun PaintScreen(
         confirmButton = { TextButton(onClick = { save(onClose) }) { Text(stringResource(R.string.save)) } },
         dismissButton = { Row { TextButton(onClick = onClose) { Text(stringResource(R.string.dont_save)) }; TextButton(onClick = { closeRequested = false }) { Text(stringResource(R.string.cancel)) } } },
     )
+    if (colorPickerOpen) PaintColorPicker(
+        initialColor = selectedColor,
+        onChoose = { selectedColor = it; colorPickerOpen = false },
+        onDismiss = { colorPickerOpen = false },
+    )
     if (saveAsRequested) AlertDialog(
         modifier = Modifier.dialogKeys(saveAsName.isNotBlank(), ::submitSaveAs) { saveAsRequested = false },
         onDismissRequest = { saveAsRequested = false }, title = { Text(stringResource(R.string.save_as)) },
@@ -413,16 +435,109 @@ private fun ToolButton(icon: Int, label: String, selected: Boolean, action: () -
     }
 }
 
-private fun renderPng(size: IntSize, base: Bitmap?, actions: List<PaintAction>): ByteArray {
+@Composable
+private fun PaintColorPicker(initialColor: Int, onChoose: (Int) -> Unit, onDismiss: () -> Unit) {
+    val initialHsv = remember(initialColor) { FloatArray(3).also { AndroidColor.colorToHSV(initialColor, it) } }
+    var hue by remember(initialColor) { mutableFloatStateOf(initialHsv[0]) }
+    var saturation by remember(initialColor) { mutableFloatStateOf(initialHsv[1]) }
+    var brightness by remember(initialColor) { mutableFloatStateOf(initialHsv[2]) }
+    val preview = AndroidColor.HSVToColor(floatArrayOf(hue, saturation, brightness))
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Вибрати колір") },
+        text = {
+            Column {
+                Text("Торкніться палітри або перетягніть указівник")
+                Spacer(Modifier.height(10.dp))
+                Canvas(
+                    Modifier.fillMaxWidth().height(180.dp).border(1.dp, Color.Gray)
+                        .pointerInput(Unit) {
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                fun choose(point: Offset) {
+                                    hue = (point.x / size.width.coerceAtLeast(1) * 360f).coerceIn(0f, 359.9f)
+                                    saturation = (point.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                    if (brightness < 0.05f) brightness = 1f
+                                }
+                                choose(down.position)
+                                down.consume()
+                                do {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                    choose(change.position)
+                                    val pressed = change.pressed
+                                    change.consume()
+                                } while (pressed)
+                            }
+                        }.semantics { contentDescription = "Палітра кольорів" },
+                ) {
+                    val columns = 72
+                    val rows = 18
+                    val cellWidth = size.width / columns
+                    val cellHeight = size.height / rows
+                    for (row in 0 until rows) for (column in 0 until columns) {
+                        val color = AndroidColor.HSVToColor(floatArrayOf(column * 360f / columns, (row + 0.5f) / rows, 1f))
+                        drawRect(Color(color), Offset(column * cellWidth, row * cellHeight), Size(cellWidth + 1f, cellHeight + 1f))
+                    }
+                    val marker = Offset(hue / 360f * size.width, saturation * size.height)
+                    drawCircle(Color.Black, radius = 11.dp.toPx(), center = marker, style = Stroke(2.dp.toPx()))
+                    drawCircle(Color.White, radius = 8.dp.toPx(), center = marker, style = Stroke(2.dp.toPx()))
+                }
+                Spacer(Modifier.height(12.dp))
+                Text("Яскравість")
+                Slider(value = brightness, onValueChange = { brightness = it }, valueRange = 0f..1f)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(32.dp).background(Color(preview)).border(1.dp, Color.Gray))
+                    Spacer(Modifier.width(10.dp))
+                    Text("#" + Integer.toHexString(preview and 0xFFFFFF).padStart(6, '0').uppercase())
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = { onChoose(preview) }) { Text("Вибрати") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Скасувати") } },
+    )
+}
+
+private fun renderPaintBytes(size: IntSize, base: Bitmap?, actions: List<PaintAction>, name: String): ByteArray {
     val bitmap = renderBitmap(size, base, actions)
     return try {
-        ByteArrayOutputStream().use { output -> bitmap.compress(Bitmap.CompressFormat.PNG, 100, output); output.toByteArray() }
+        if (name.endsWith(".bmp", ignoreCase = true)) encodeBmp24(bitmap)
+        else ByteArrayOutputStream().use { output ->
+            check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)) { "Не вдалося закодувати PNG" }
+            output.toByteArray()
+        }
     } finally {
         bitmap.recycle()
     }
 }
 
-private fun renderBitmap(size: IntSize, base: Bitmap?, actions: List<PaintAction>): Bitmap {
+internal fun encodeBmp24(bitmap: Bitmap): ByteArray {
+    val width = bitmap.width
+    val height = bitmap.height
+    val rowSize = ((width.toLong() * 3 + 3) / 4 * 4).toInt()
+    val fileSize = 54L + rowSize.toLong() * height
+    require(fileSize <= Int.MAX_VALUE) { "Зображення завелике для BMP" }
+    val output = ByteArrayOutputStream(fileSize.toInt())
+    fun short(value: Int) { output.write(value and 0xFF); output.write(value ushr 8 and 0xFF) }
+    fun int(value: Int) { short(value); short(value ushr 16) }
+    output.write('B'.code); output.write('M'.code)
+    int(fileSize.toInt()); int(0); int(54)
+    int(40); int(width); int(height); short(1); short(24)
+    int(0); int(rowSize * height); int(2835); int(2835); int(0); int(0)
+    val pixels = IntArray(width)
+    for (y in height - 1 downTo 0) {
+        bitmap.getPixels(pixels, 0, width, 0, y, width, 1)
+        pixels.forEach { pixel ->
+            output.write(AndroidColor.blue(pixel))
+            output.write(AndroidColor.green(pixel))
+            output.write(AndroidColor.red(pixel))
+        }
+        repeat(rowSize - width * 3) { output.write(0) }
+    }
+    return output.toByteArray()
+}
+
+internal fun renderBitmap(size: IntSize, base: Bitmap?, actions: List<PaintAction>): Bitmap {
     val bitmap = Bitmap.createBitmap(size.width, size.height, Bitmap.Config.ARGB_8888)
     val canvas = AndroidCanvas(bitmap); canvas.drawColor(AndroidColor.WHITE)
     base?.let { canvas.drawBitmap(it, null, Rect(0, 0, size.width, size.height), null) }
@@ -485,7 +600,7 @@ private fun shapePath(shape: PaintShape, start: Offset, end: Offset): Path {
     return path
 }
 
-private fun floodFill(bitmap: Bitmap, startX: Int, startY: Int, replacement: Int) {
+internal fun floodFill(bitmap: Bitmap, startX: Int, startY: Int, replacement: Int) {
     if (startX !in 0 until bitmap.width || startY !in 0 until bitmap.height) return
     val target = bitmap.getPixel(startX, startY)
     if (target == replacement) return

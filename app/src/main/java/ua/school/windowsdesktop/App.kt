@@ -163,6 +163,20 @@ fun WindowsLearningDesktopApp(
                 repository.createPaint(name, pictures.id, bytes)
             }
         }
+        val bundledContent = context.getSharedPreferences("bundled_content", android.content.Context.MODE_PRIVATE)
+        if (!bundledContent.getBoolean("coloring_pages_v1_seeded", false)) {
+            val coloringFolder = rootChildren.firstOrNull { it.kind == FileKind.FOLDER && it.name == "Розмальовки" }
+                ?: repository.createFolder("Розмальовки", FileOperations.ROOT_ID)
+            val existingNames = repository.children(coloringFolder.id).map { it.name }.toSet()
+            (1..5).forEach { number ->
+                val name = "$number-paint.bmp"
+                if (name !in existingNames) {
+                    val bytes = withContext(Dispatchers.IO) { context.assets.open("coloring/$name").use { it.readBytes() } }
+                    repository.createPaint(name, coloringFolder.id, bytes)
+                }
+            }
+            bundledContent.edit().putBoolean("coloring_pages_v1_seeded", true).apply()
+        }
         val musicFolder = rootChildren.firstOrNull { it.kind == FileKind.FOLDER && it.name == "Музика" }
         if (musicFolder != null) {
             val existingNames = repository.children(musicFolder.id).map { it.name }.toSet()
@@ -687,6 +701,7 @@ private fun nextBrowserDownloadName(original: String, existing: List<FileNode>):
                 node.name.endsWith(".docx", true) -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
                 node.name.endsWith(".txt", true) -> "text/plain"
                 node.name.endsWith(".png", true) -> "image/png"
+                node.name.endsWith(".bmp", true) -> "image/bmp"
                 node.name.endsWith(".jpg", true) || node.name.endsWith(".jpeg", true) -> "image/jpeg"
                 node.name.endsWith(".mp3", true) -> "audio/mpeg"
                 else -> "application/octet-stream"
@@ -1502,7 +1517,7 @@ internal fun displayName(node: FileNode, showFileExtensions: Boolean): String =
 
 internal fun displayFileName(name: String, kind: FileKind, showFileExtensions: Boolean): String {
     if (showFileExtensions || kind == FileKind.FOLDER) return name
-    val extension = when (kind) { FileKind.TEXT -> ".txt"; FileKind.PAINT -> when { name.endsWith(".jpg", true) -> ".jpg"; name.endsWith(".jpeg", true) -> ".jpeg"; name.endsWith(".mp3", true) -> ".mp3"; else -> ".png" }; FileKind.FOLDER -> "" }
+    val extension = when (kind) { FileKind.TEXT -> ".txt"; FileKind.PAINT -> when { name.endsWith(".jpg", true) -> ".jpg"; name.endsWith(".jpeg", true) -> ".jpeg"; name.endsWith(".bmp", true) -> ".bmp"; name.endsWith(".mp3", true) -> ".mp3"; else -> ".png" }; FileKind.FOLDER -> "" }
     return if (name.endsWith(extension, ignoreCase = true)) name.dropLast(extension.length) else name
 }
 

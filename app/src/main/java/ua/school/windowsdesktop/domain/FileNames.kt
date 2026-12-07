@@ -17,8 +17,8 @@ internal object FileNames {
             FileKind.TEXT -> if (name.endsWith(".docx", true)) ".docx" else ".txt"
             FileKind.PAINT -> ".png"
         }
-        if (kind == FileKind.PAINT && (name.endsWith(".jpg", true) || name.endsWith(".jpeg", true) || name.endsWith(".mp3", true))) {
-            // Imported photos keep their original JPEG extension.
+        if (kind == FileKind.PAINT && (name.endsWith(".jpg", true) || name.endsWith(".jpeg", true) || name.endsWith(".bmp", true) || name.endsWith(".mp3", true))) {
+            // Imported images keep their original extension.
         } else if (extension.isNotEmpty() && !name.endsWith(extension, ignoreCase = true)) {
             if ('.' in name) throw FileOperationException(FileError.INVALID_EXTENSION)
             name += extension

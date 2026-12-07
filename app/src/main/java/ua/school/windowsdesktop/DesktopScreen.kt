@@ -150,6 +150,21 @@ internal fun DesktopScreen(
         val rows = ((maxHeight.value - 12f) / 100f).toInt().coerceAtLeast(1)
         val maxIconX = with(density) { (maxWidth - 96.dp).toPx() }.coerceAtLeast(0f)
         val maxIconY = with(density) { (maxHeight - 108.dp).toPx() }.coerceAtLeast(0f)
+        LaunchedEffect(nodes, positions, maxIconX, maxIconY) {
+            val coloringFolder = nodes.firstOrNull {
+                it.parentId == FileOperations.ROOT_ID && it.trashedAt == null &&
+                    it.kind == FileKind.FOLDER && it.name == "Розмальовки"
+            }
+            if (coloringFolder != null && coloringFolder.id !in positions) {
+                val position = DesktopPosition(
+                    with(density) { 116.dp.toPx() }.coerceAtMost(maxIconX),
+                    with(density) { 12.dp.toPx() }.coerceAtMost(maxIconY),
+                )
+                val updated = positions + (coloringFolder.id to position)
+                positions = updated
+                saveDesktopPositions(context, updated)
+            }
+        }
         fun move(position: DesktopPosition, delta: Offset) = DesktopPosition(
             (position.x + delta.x).coerceIn(0f, maxIconX),
             (position.y + delta.y).coerceIn(0f, maxIconY),
