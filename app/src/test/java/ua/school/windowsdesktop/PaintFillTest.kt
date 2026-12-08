@@ -18,6 +18,28 @@ import org.robolectric.annotation.GraphicsMode
 @Config(sdk = [35])
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class PaintFillTest {
+    @Test fun magnifierChangesScaleByFivePercentAroundClickWithoutChangingDocumentSize() {
+        val canvas = IntSize(600, 400)
+        val document = IntSize(1200, 800)
+        val click = Offset(300f, 250f)
+        val original = paintViewport(canvas, document)!!
+        val documentPoint = original.toDocument(click)!!
+
+        val zoomIn = stepPaintZoom(1f, zoomOut = false)
+        assertEquals(1.05f, zoomIn, 0.0001f)
+        val center = zoomCenterForClick(canvas, original, click, zoomIn)
+        val enlarged = paintViewport(canvas, document, zoomIn, center)!!
+        assertEquals(original.scale * 1.05f, enlarged.scale, 0.0001f)
+        assertEquals(click.x, enlarged.toScreen(documentPoint).x, 0.01f)
+        assertEquals(click.y, enlarged.toScreen(documentPoint).y, 0.01f)
+        assertEquals(document, enlarged.document)
+
+        val zoomOut = stepPaintZoom(zoomIn, zoomOut = true)
+        assertEquals(1f, zoomOut, 0.0001f)
+        assertEquals(0.25f, stepPaintZoom(0.25f, zoomOut = true), 0.0001f)
+        assertEquals(5f, stepPaintZoom(5f, zoomOut = false), 0.0001f)
+    }
+
     @Test fun coloredBmpSavesAsBmpAndCanBeOpenedAgain() {
         val original = Bitmap.createBitmap(3, 2, Bitmap.Config.ARGB_8888)
         try {
@@ -67,19 +89,28 @@ class PaintFillTest {
         }
     }
 
-    @Test fun coloringPagesStayInsideLinesWhenPaintScalesThemToTheCanvas() {
+    @Test fun coloringPagesKeepTheirProportionsAndFillAfterViewportScaling() {
         val assets = RuntimeEnvironment.getApplication().assets
         val insideCloud = listOf(150 to 100, 100 to 150, 200 to 150, 200 to 140, 100 to 100)
         for (number in 1..5) {
             val source = assets.open("coloring/$number-paint.bmp").use { BitmapFactory.decodeStream(it) }!!
             try {
+                val document = IntSize(source.width, source.height)
                 for (size in listOf(IntSize(800, 600), IntSize(360, 560))) {
+                    val viewport = paintViewport(size, document)!!
+                    assertEquals("page $number has uniform horizontal scale", source.width * viewport.scale, size.width - 2f * viewport.left, 0.01f)
+                    assertEquals("page $number has uniform vertical scale", source.height * viewport.scale, size.height - 2f * viewport.top, 0.01f)
                     val (x, y) = insideCloud[number - 1]
-                    val position = Offset(x * size.width.toFloat() / source.width, y * size.height.toFloat() / source.height)
-                    val filled = renderBitmap(size, source, listOf(PaintAction(PaintTool.FILL, listOf(position), Color.RED, 5f)))
+                    val screenPosition = viewport.toScreen(Offset(x.toFloat(), y.toFloat()))
+                    val position = viewport.toDocument(screenPosition)!!
+                    assertEquals(x.toFloat(), position.x, 0.01f)
+                    assertEquals(y.toFloat(), position.y, 0.01f)
+                    val filled = renderBitmap(document, source, listOf(PaintAction(PaintTool.FILL, listOf(position), Color.RED, 5f)))
                     try {
-                        assertEquals("scaled cloud in page $number at $size", Color.RED, filled.getPixel(position.x.toInt(), position.y.toInt()))
-                        assertEquals("scaled background in page $number at $size", Color.WHITE, filled.getPixel(2, 2))
+                        assertEquals(source.width, filled.width)
+                        assertEquals(source.height, filled.height)
+                        assertEquals("cloud in page $number at $size", Color.RED, filled.getPixel(position.x.toInt(), position.y.toInt()))
+                        assertEquals("background in page $number at $size", Color.WHITE, filled.getPixel(2, 2))
                     } finally {
                         filled.recycle()
                     }

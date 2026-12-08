@@ -27,7 +27,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
@@ -37,6 +36,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.PointerIcon as ComposePointerIcon
 import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.platform.LocalView
 import android.view.PointerIcon
@@ -52,6 +52,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import java.io.ByteArrayOutputStream
+import kotlin.math.min
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -59,7 +60,7 @@ import ua.school.windowsdesktop.data.LearningFileRepository
 import ua.school.windowsdesktop.domain.FileNode
 import ua.school.windowsdesktop.domain.FileOperations
 
-internal enum class PaintTool { PENCIL, BRUSH, ERASER, FILL, LINE, CURVE, RECTANGLE, OVAL, SHAPE, TEXT }
+internal enum class PaintTool { PENCIL, BRUSH, ERASER, FILL, LINE, CURVE, RECTANGLE, OVAL, SHAPE, TEXT, MAGNIFIER }
 internal enum class PaintShape { TRIANGLE, RIGHT_TRIANGLE, STAR4, STAR5, STAR6, DIAMOND, PENTAGON, ROUNDED_RECT, HEART, ARROW_UP, ARROW_DOWN, ARROW_LEFT, ARROW_RIGHT }
 internal data class PaintAction(
     val tool: PaintTool,
@@ -97,6 +98,9 @@ fun PaintScreen(
     val localView = LocalView.current
     var hoverPoint by remember { mutableStateOf<Offset?>(null) }
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
+    var documentSize by remember(file?.id) { mutableStateOf(IntSize.Zero) }
+    var zoomFactor by remember(file?.id) { mutableFloatStateOf(1f) }
+    var viewCenter by remember(file?.id) { mutableStateOf<Offset?>(null) }
     var loaded by remember(file?.id) { mutableStateOf(file == null) }
     var dirty by remember(file?.id) { mutableStateOf(false) }
     var closeRequested by remember { mutableStateOf(false) }
@@ -123,6 +127,7 @@ fun PaintScreen(
             val decoded = withContext(Dispatchers.Default) { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }
                 ?: error("Не вдалося декодувати малюнок ${file.name}")
             baseBitmap = decoded
+            documentSize = IntSize(decoded.width, decoded.height)
             loaded = true
         } catch (failure: Exception) {
             onError(failure.message ?: "Не вдалося відкрити малюнок")
@@ -133,9 +138,9 @@ fun PaintScreen(
     DisposableEffect(bitmapToDispose) { onDispose { bitmapToDispose?.recycle() } }
 
     fun save(after: () -> Unit = {}) {
-        if (canvasSize.width <= 0 || canvasSize.height <= 0) return
+        if (documentSize.width <= 0 || documentSize.height <= 0) return
         scope.launch { try {
-            val size = canvasSize
+            val size = documentSize
             val savedBase = baseBitmap
             val savedActions = actions
             val bytes = withContext(Dispatchers.Default) { renderPaintBytes(size, savedBase, savedActions, currentName) }
@@ -148,9 +153,9 @@ fun PaintScreen(
         } catch (failure: Exception) { onError(failure.message ?: "Не вдалося зберегти малюнок") } }
     }
     fun submitSaveAs() {
-        if (saveAsName.isBlank() || canvasSize == IntSize.Zero) return
+        if (saveAsName.isBlank() || documentSize == IntSize.Zero) return
         scope.launch { try {
-            val size = canvasSize
+            val size = documentSize
             val savedBase = baseBitmap
             val savedActions = actions
             val bytes = withContext(Dispatchers.Default) { renderPaintBytes(size, savedBase, savedActions, saveAsName) }
@@ -234,23 +239,31 @@ fun PaintScreen(
                         }
                     }
                     ToolButton(R.drawable.paint_text, stringResource(R.string.text_tool), tool == PaintTool.TEXT) { selectedActionIndex = null; tool = PaintTool.TEXT }
+                    ToolButton(R.drawable.paint_magnifier, "Лупа", tool == PaintTool.MAGNIFIER) { selectedActionIndex = null; tool = PaintTool.MAGNIFIER }
                 }
                 if (!loaded) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
                 else {
                 // The completed drawing is rasterized only when its history changes. The active
                 // stroke is drawn directly below, which avoids allocating a full-screen bitmap
                 // for every pointer event on low-memory tablets.
-                val previewBitmap = remember(canvasSize, baseBitmap, actions) {
-                    if (canvasSize.width > 0 && canvasSize.height > 0) renderBitmap(canvasSize, baseBitmap, actions) else null
+                val previewBitmap = remember(documentSize, baseBitmap, actions) {
+                    if (documentSize.width > 0 && documentSize.height > 0) renderBitmap(documentSize, baseBitmap, actions) else null
                 }
                 DisposableEffect(previewBitmap) { onDispose { previewBitmap?.recycle() } }
                 val selectedBounds = selectedActionIndex?.let { actions.getOrNull(it)?.let(::actionBounds) }
+                val viewport = remember(canvasSize, documentSize, zoomFactor, viewCenter) {
+                    paintViewport(canvasSize, documentSize, zoomFactor, viewCenter)
+                }
                 Canvas(Modifier.fillMaxSize().padding(10.dp).background(Color.White).border(1.dp, Color.Gray)
-                .onSizeChanged { canvasSize = it }
+                .onSizeChanged {
+                    canvasSize = it
+                    if (documentSize == IntSize.Zero && it.width > 0 && it.height > 0) documentSize = it
+                }
                 .pointerHoverIcon(ComposePointerIcon(PointerIcon.getSystemIcon(localView.context,
-                    hoverPoint?.let { point -> selectedBounds?.let { pointerIconTypeForPoint(point, it) } }
-                        ?: PointerIcon.TYPE_ARROW)))
-                .pointerInput(Unit) {
+                    if (tool == PaintTool.MAGNIFIER) PointerIcon.TYPE_ZOOM_IN
+                    else (hoverPoint?.let { point -> viewport?.toDocument(point)?.let { docPoint -> selectedBounds?.let { pointerIconTypeForPoint(docPoint, it) } } }
+                        ?: PointerIcon.TYPE_ARROW))))
+                .pointerInput(viewport) {
                     awaitPointerEventScope {
                         while (true) {
                             val event = awaitPointerEvent()
@@ -259,17 +272,38 @@ fun PaintScreen(
                     }
                 }
                 // Keep this handler alive across recompositions, including selection and Shift changes.
-                .pointerInput(Unit) {
+                .pointerInput(viewport) {
                     awaitEachGesture {
                         val down = awaitFirstDown()
+                        val secondaryButton = currentEvent.buttons.isSecondaryPressed
+                        val transform = viewport ?: return@awaitEachGesture
+                        val start = transform.toDocument(down.position) ?: return@awaitEachGesture
+                        fun point(position: Offset): Offset = transform.toDocumentClamped(position)
                         paintFocusRequester.requestFocus()
                         down.consume()
+                        if (tool == PaintTool.MAGNIFIER) {
+                            var released = false
+                            do {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                change.consume()
+                                released = !change.pressed
+                            } while (!released)
+                            if (released) {
+                                val nextZoom = stepPaintZoom(zoomFactor, zoomOut = secondaryButton)
+                                if (nextZoom != zoomFactor) {
+                                    viewCenter = zoomCenterForClick(canvasSize, transform, down.position, nextZoom / zoomFactor)
+                                    zoomFactor = nextZoom
+                                }
+                            }
+                            return@awaitEachGesture
+                        }
                         val before = actions
                         val activeIndex = selectedActionIndex
                         val original = activeIndex?.let { actions.getOrNull(it) }
                         val bounds = original?.let(::actionBounds)
                         if (original != null && bounds != null) {
-                            val mode = selectionModeForPoint(down.position, bounds)
+                            val mode = selectionModeForPoint(start, bounds)
                             if (mode < 0) {
                                 // Commit on an outside click; never search older actions for selection.
                                 selectedActionIndex = null
@@ -280,7 +314,7 @@ fun PaintScreen(
                                 do {
                                     val event = awaitPointerEvent()
                                     val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                    val delta = change.position - down.position
+                                    val delta = point(change.position) - start
                                     val target = transformedBounds(bounds, delta, mode)
                                     if (delta != Offset.Zero || actions != before) {
                                         actions = before.toMutableList().also { it[activeIndex] = transformAction(original, bounds, target) }
@@ -296,12 +330,11 @@ fun PaintScreen(
                         }
                         val gestureTool = tool
                         if (gestureTool == PaintTool.CURVE) {
-                            val start = down.position
                             var released = false
                             do {
                                 val event = awaitPointerEvent()
                                 val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                val point = change.position
+                                val point = point(change.position)
                                 activeCurve = when (curveStage) {
                                     0 -> PaintAction(PaintTool.CURVE, listOf(start, start + (point - start) / 3f, start + (point - start) * 2f / 3f, point), selectedColor, selectedWidth)
                                     1 -> activeCurve?.copy(points = activeCurve!!.points.toMutableList().also { it[1] = point })
@@ -321,9 +354,9 @@ fun PaintScreen(
                                 released = !change.pressed
                             } while (!released)
                             if (released) {
-                                if (gestureTool == PaintTool.TEXT) { textPosition = down.position; enteredText = "" }
+                                if (gestureTool == PaintTool.TEXT) { textPosition = start; enteredText = "" }
                                 else {
-                                    actions = actions + PaintAction(PaintTool.FILL, listOf(down.position), selectedColor, selectedWidth)
+                                    actions = actions + PaintAction(PaintTool.FILL, listOf(start), selectedColor, selectedWidth)
                                     redoActions = emptyList(); dirty = true
                                 }
                             }
@@ -332,19 +365,20 @@ fun PaintScreen(
                         val color = if (gestureTool == PaintTool.ERASER) AndroidColor.WHITE else selectedColor
                         val width = when (gestureTool) { PaintTool.ERASER -> selectedWidth * 4; PaintTool.BRUSH -> selectedWidth * 2; else -> selectedWidth }
                         val isShape = gestureTool in listOf(PaintTool.LINE, PaintTool.RECTANGLE, PaintTool.OVAL, PaintTool.SHAPE)
-                        var drawing = PaintAction(gestureTool, listOf(down.position, down.position), color, width, shape = if (gestureTool == PaintTool.SHAPE) shape else null)
+                        var drawing = PaintAction(gestureTool, listOf(start, start), color, width, shape = if (gestureTool == PaintTool.SHAPE) shape else null)
                         activeAction = drawing
                         var completed = false
                         try {
                             do {
                                 val event = awaitPointerEvent()
                                 val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                val moved = point(change.position)
                                 val end = when {
-                                    shiftPressed && gestureTool in listOf(PaintTool.RECTANGLE, PaintTool.OVAL, PaintTool.SHAPE) -> constrainedSquareEnd(down.position, change.position)
-                                    shiftPressed && gestureTool == PaintTool.LINE -> constrainedLineEnd(down.position, change.position)
-                                    else -> change.position
+                                    shiftPressed && gestureTool in listOf(PaintTool.RECTANGLE, PaintTool.OVAL, PaintTool.SHAPE) -> constrainedSquareEnd(start, moved)
+                                    shiftPressed && gestureTool == PaintTool.LINE -> constrainedLineEnd(start, moved)
+                                    else -> moved
                                 }
-                                drawing = drawing.copy(points = if (isShape) listOf(down.position, end) else drawing.points + end)
+                                drawing = drawing.copy(points = if (isShape) listOf(start, end) else drawing.points + end)
                                 activeAction = drawing
                                 change.consume()
                                 completed = !change.pressed
@@ -361,17 +395,29 @@ fun PaintScreen(
                     }
                 }
         ) {
-            previewBitmap?.let { drawImage(it.asImageBitmap(), dstSize = canvasSize) }
-            activeAction?.let { action -> drawIntoCanvas { drawPaintAction(it.nativeCanvas, null, action) } }
-            activeCurve?.let { action -> drawIntoCanvas { drawPaintAction(it.nativeCanvas, null, action) } }
+            viewport?.let { transform ->
+                drawIntoCanvas {
+                    val nativeCanvas = it.nativeCanvas
+                    nativeCanvas.save()
+                    nativeCanvas.translate(transform.left, transform.top)
+                    nativeCanvas.scale(transform.scale, transform.scale)
+                    nativeCanvas.clipRect(0, 0, documentSize.width, documentSize.height)
+                    previewBitmap?.let { bitmap -> nativeCanvas.drawBitmap(bitmap, 0f, 0f, null) }
+                    activeAction?.let { action -> drawPaintAction(nativeCanvas, null, action) }
+                    activeCurve?.let { action -> drawPaintAction(nativeCanvas, null, action) }
+                    nativeCanvas.restore()
+                }
+            }
             selectedActionIndex?.let { index ->
                 actions.getOrNull(index)?.let { action ->
                     actionBounds(action)?.let { bounds ->
-                        drawRect(Color(0xFF1976D2), bounds.topLeft, bounds.size, style = Stroke(2f, pathEffect = androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(8f, 6f))))
-                        selectionHandles(bounds).forEach { center ->
-                            val origin = center - Offset(4f, 4f)
-                            drawRect(Color.White, origin, Size(8f, 8f))
-                            drawRect(Color(0xFF1976D2), origin, Size(8f, 8f), style = Stroke(1f))
+                        viewport?.let { transform ->
+                            drawRect(Color(0xFF1976D2), transform.toScreen(bounds.topLeft), Size(bounds.width * transform.scale, bounds.height * transform.scale), style = Stroke(2f, pathEffect = androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(8f, 6f))))
+                            selectionHandles(bounds).map(transform::toScreen).forEach { center ->
+                                val origin = center - Offset(4f, 4f)
+                                drawRect(Color.White, origin, Size(8f, 8f))
+                                drawRect(Color(0xFF1976D2), origin, Size(8f, 8f), style = Stroke(1f))
+                            }
                         }
                     }
                 }
@@ -537,10 +583,54 @@ internal fun encodeBmp24(bitmap: Bitmap): ByteArray {
     return output.toByteArray()
 }
 
+internal data class PaintViewport(val left: Float, val top: Float, val scale: Float, val document: IntSize) {
+    fun toDocument(screen: Offset): Offset? {
+        val x = (screen.x - left) / scale
+        val y = (screen.y - top) / scale
+        return if (x >= 0f && y >= 0f && x < document.width && y < document.height) Offset(x, y) else null
+    }
+
+    fun toDocumentClamped(screen: Offset): Offset = Offset(
+        ((screen.x - left) / scale).coerceIn(0f, document.width - 1f),
+        ((screen.y - top) / scale).coerceIn(0f, document.height - 1f),
+    )
+
+    fun toScreen(point: Offset): Offset = Offset(left + point.x * scale, top + point.y * scale)
+}
+
+internal fun paintViewport(canvas: IntSize, document: IntSize, zoom: Float = 1f, center: Offset? = null): PaintViewport? {
+    if (canvas.width <= 0 || canvas.height <= 0 || document.width <= 0 || document.height <= 0) return null
+    require(zoom > 0f) { "Zoom must be positive" }
+    val scale = min(canvas.width.toFloat() / document.width, canvas.height.toFloat() / document.height) * zoom
+    val focus = center ?: Offset(document.width / 2f, document.height / 2f)
+    val imageWidth = document.width * scale
+    val imageHeight = document.height * scale
+    return PaintViewport(
+        left = if (imageWidth <= canvas.width) (canvas.width - imageWidth) / 2f
+            else (canvas.width / 2f - focus.x * scale).coerceIn(canvas.width - imageWidth, 0f),
+        top = if (imageHeight <= canvas.height) (canvas.height - imageHeight) / 2f
+            else (canvas.height / 2f - focus.y * scale).coerceIn(canvas.height - imageHeight, 0f),
+        scale = scale,
+        document = document,
+    )
+}
+
+internal fun zoomCenterForClick(canvas: IntSize, viewport: PaintViewport, click: Offset, scaleRatio: Float): Offset {
+    val documentPoint = viewport.toDocument(click) ?: viewport.toDocumentClamped(click)
+    val nextScale = viewport.scale * scaleRatio
+    return Offset(
+        documentPoint.x + (canvas.width / 2f - click.x) / nextScale,
+        documentPoint.y + (canvas.height / 2f - click.y) / nextScale,
+    )
+}
+
+internal fun stepPaintZoom(current: Float, zoomOut: Boolean): Float =
+    (current + if (zoomOut) -0.05f else 0.05f).coerceIn(0.25f, 5f)
+
 internal fun renderBitmap(size: IntSize, base: Bitmap?, actions: List<PaintAction>): Bitmap {
     val bitmap = Bitmap.createBitmap(size.width, size.height, Bitmap.Config.ARGB_8888)
     val canvas = AndroidCanvas(bitmap); canvas.drawColor(AndroidColor.WHITE)
-    base?.let { canvas.drawBitmap(it, null, Rect(0, 0, size.width, size.height), null) }
+    base?.let { canvas.drawBitmap(it, 0f, 0f, null) }
     actions.forEach { action -> drawPaintAction(canvas, bitmap, action) }
     return bitmap
 }
@@ -554,6 +644,7 @@ private fun drawPaintAction(canvas: AndroidCanvas, bitmap: Bitmap?, action: Pain
     when (action.tool) {
         PaintTool.PENCIL, PaintTool.BRUSH, PaintTool.ERASER -> action.points.zipWithNext().forEach { (a, b) -> canvas.drawLine(a.x, a.y, b.x, b.y, paint) }
         PaintTool.FILL -> bitmap?.let { floodFill(it, start.x.toInt(), start.y.toInt(), action.color) }
+        PaintTool.MAGNIFIER -> Unit
         PaintTool.LINE -> canvas.drawLine(start.x, start.y, end.x, end.y, paint)
         PaintTool.CURVE -> if (action.points.size >= 4) {
             val path = Path().apply { moveTo(start.x, start.y); cubicTo(action.points[1].x, action.points[1].y, action.points[2].x, action.points[2].y, action.points[3].x, action.points[3].y) }
